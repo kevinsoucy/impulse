@@ -141,3 +141,251 @@ resources:
               dataset_version: ${var.dataset_version}
               catalog: ${var.catalog}
               schema_prefix: ${var.schema_prefix}
+
+    # ─────────────────────────────────────────────────────────────────────────
+    # Load test (story S-7) — synthetic generation → event detection, isolated
+    # ─────────────────────────────────────────────────────────────────────────
+    # gen → runs 00_data_generation (writes synthetic object_tracks + companion
+    #       tables to demo_loadtest_*; self_check=false because detect runs next).
+    # detect → runs 02_detect_events against the generated data (per_frame path).
+    # No real data, no ingest/visualize. Deploy + run with `-t loadtest`.
+    loadtest_job:
+      name: "adas [${var.schema_prefix}] — load test (generate → detect)"
+      description: "Generates synthetic object_tracks + companion tables at configurable scale (00_data_generation), then runs the cross-series event detection (02_detect_events) against it. Isolated in demo_loadtest_* schemas."
+      # Serverless scaling mode (STANDARD = cost-optimized; PERFORMANCE_OPTIMIZED = aggressive).
+      performance_target: ${var.lt_performance_target}
+
+      environments:
+        - environment_key: serverless
+          spec:
+            client: "4"
+            dependencies:
+              - ${workspace.root_path}/artifacts/.internal/databricks_impulse-0.0.3-py3-none-any.whl
+              - ${workspace.root_path}/artifacts/.internal/byod_demo-0.1.0-py3-none-any.whl
+              # Pinned to serverless env v4 pre-installed versions (see run_all_job).
+              - numpy==2.1.3
+              - pandas==2.2.3
+              - pyarrow==19.0.1
+              - PyYAML
+              - pydantic==2.11.7
+
+      tasks:
+
+        - task_key: gen
+          environment_key: serverless
+          notebook_task:
+            notebook_path: ../../00_data_generation.py
+            base_parameters:
+              adapter: ${var.adapter}
+              dataset_version: ${var.dataset_version}
+              catalog: ${var.catalog}
+              schema_prefix: ${var.schema_prefix}
+              n_containers: ${var.lt_n_containers}
+              duration_s: ${var.lt_duration_s}
+              frame_hz: ${var.lt_frame_hz}
+              entities_per_frame: ${var.lt_entities_per_frame}
+              track_len_mean_s: ${var.lt_track_len_mean_s}
+              skew: ${var.lt_skew}
+              seed: ${var.lt_seed}
+              encoding: ${var.lt_encoding}
+              # 02_detect_events runs the full event suite next, so skip the
+              # in-notebook self-check on the per_frame load-test path.
+              self_check: "false"
+              shuffle_partitions: ${var.lt_shuffle_partitions}
+
+        - task_key: detect
+          depends_on:
+            - task_key: gen
+          environment_key: serverless
+          notebook_task:
+            notebook_path: ../../02_detect_events.py
+            base_parameters:
+              adapter: ${var.adapter}
+              dataset_version: ${var.dataset_version}
+              catalog: ${var.catalog}
+              schema_prefix: ${var.schema_prefix}
+              shuffle_partitions: ${var.lt_shuffle_partitions}
+              reduce_partitions: ${var.lt_reduce_partitions}
+
+    # ─────────────────────────────────────────────────────────────────────────
+    # Generation only (no detect) — for encodings 02 can't read (rle), validated
+    # by 00's own in-notebook cross-series self-check (self_check=true).
+    # ─────────────────────────────────────────────────────────────────────────
+    loadtest_gen_job:
+      name: "adas [${var.schema_prefix}] — load test generation only (00 + self-check)"
+      description: "Runs 00_data_generation with the in-notebook self-check (no 02). Used for the rle encoding, which 02's point-in-time registration cannot consume."
+
+      environments:
+        - environment_key: serverless
+          spec:
+            client: "4"
+            dependencies:
+              - ${workspace.root_path}/artifacts/.internal/databricks_impulse-0.0.3-py3-none-any.whl
+              - ${workspace.root_path}/artifacts/.internal/byod_demo-0.1.0-py3-none-any.whl
+              - numpy==2.1.3
+              - pandas==2.2.3
+              - pyarrow==19.0.1
+              - PyYAML
+              - pydantic==2.11.7
+
+      tasks:
+        - task_key: gen
+          environment_key: serverless
+          notebook_task:
+            notebook_path: ../../00_data_generation.py
+            base_parameters:
+              adapter: ${var.adapter}
+              dataset_version: ${var.dataset_version}
+              catalog: ${var.catalog}
+              schema_prefix: ${var.schema_prefix}
+              n_containers: ${var.lt_n_containers}
+              duration_s: ${var.lt_duration_s}
+              frame_hz: ${var.lt_frame_hz}
+              entities_per_frame: ${var.lt_entities_per_frame}
+              track_len_mean_s: ${var.lt_track_len_mean_s}
+              skew: ${var.lt_skew}
+              seed: ${var.lt_seed}
+              encoding: ${var.lt_encoding}
+              self_check: ${var.lt_self_check}
+
+    # ─────────────────────────────────────────────────────────────────────────
+    # Regression guard for the distributed under-count (BL-033, folds in BL-034).
+    # gen → detect → regression_check. The defect (per-group reduction dropping
+    # events on distributed compute) does NOT reproduce on single-machine local
+    # Spark, so the engine's local suite cannot guard it — this runs on serverless.
+    # Config is FIXED to the BL-033 recommended scale (500×60×2×15, per_frame, seed
+    # 42) so goldens are stable, and ISOLATED in demo_regression_* schemas so it never
+    # touches the demo or load-test data. Manual-trigger.
+    #   Run:  databricks bundle run regression_check_job -t loadtest --var "catalog=<cat>" --profile <ws>
+    # ─────────────────────────────────────────────────────────────────────────
+    regression_check_job:
+      name: "adas — regression guard (distributed under-count, BL-033)"
+      description: "Deterministic gen (500×60×2×15, seed 42) → detect → assert event counts == pinned Layer-2 goldens (v1 cross-series) and channel grouped-map count == drop-immune Spark-native reference (v0, BL-034). Fails if a regression reintroduces the per-group applyInPandas drop. Isolated in demo_regression_* schemas."
+
+      environments:
+        - environment_key: serverless
+          spec:
+            client: "4"
+            dependencies:
+              - ${workspace.root_path}/artifacts/.internal/databricks_impulse-0.0.3-py3-none-any.whl
+              - ${workspace.root_path}/artifacts/.internal/byod_demo-0.1.0-py3-none-any.whl
+              - numpy==2.1.3
+              - pandas==2.2.3
+              - pyarrow==19.0.1
+              - PyYAML
+              - pydantic==2.11.7
+
+      tasks:
+        - task_key: gen
+          environment_key: serverless
+          notebook_task:
+            notebook_path: ../../00_data_generation.py
+            base_parameters:
+              adapter: ${var.adapter}
+              dataset_version: ${var.dataset_version}
+              catalog: ${var.catalog}
+              schema_prefix: demo_regression
+              n_containers: "500"
+              duration_s: "60"
+              frame_hz: "2"
+              entities_per_frame: "15"
+              track_len_mean_s: "4"
+              skew: "1.0"
+              seed: "42"
+              encoding: per_frame
+              self_check: "false"
+              shuffle_partitions: "0"
+
+        - task_key: detect
+          depends_on:
+            - task_key: gen
+          environment_key: serverless
+          notebook_task:
+            notebook_path: ../../02_detect_events.py
+            base_parameters:
+              adapter: ${var.adapter}
+              dataset_version: ${var.dataset_version}
+              catalog: ${var.catalog}
+              schema_prefix: demo_regression
+              shuffle_partitions: "0"
+              reduce_partitions: "0"
+
+        - task_key: check
+          depends_on:
+            - task_key: detect
+          environment_key: serverless
+          notebook_task:
+            notebook_path: ../../regression_check.py
+            base_parameters:
+              catalog: ${var.catalog}
+              schema_prefix: demo_regression
+              adapter: ${var.adapter}
+
+    # ─────────────────────────────────────────────────────────────────────────
+    # Classic-compute variant (ADR-2 repartition-lever test). Deploy ONLY to a
+    # classic-capable workspace (e.g. fevm-impulse-classic-lt) — NOT the serverless-only
+    # fevm-adas-engine-validate, which rejects classic clusters. Same per_frame gen →
+    # detect flow as loadtest_job, but on a FIXED classic cluster where AQE
+    # coalescePartitions CAN be disabled. When reduce_partitions>0, 02 disables coalesce +
+    # repartitions the reduction, so we can see whether the explicit repartition raises the
+    # reduction task count off serverless (it does not on serverless — S-7 R13).
+    # ─────────────────────────────────────────────────────────────────────────
+    loadtest_classic_job:
+      name: "adas [${var.schema_prefix}] — load test on CLASSIC (generate → detect)"
+      description: "ADR-2 repartition-lever test on classic compute. reduce_partitions>0 disables AQE coalesce + repartitions the per-track reduction — the lever serverless re-coalesces away (S-7 R13)."
+
+      job_clusters:
+        - job_cluster_key: classic
+          new_cluster:
+            spark_version: 16.4.x-scala2.12
+            node_type_id: m5d.2xlarge   # 8 cores / 32 GB
+            num_workers: 8               # 64 worker cores — headroom above the reduction's AQE-coalesced task count
+            data_security_mode: SINGLE_USER
+
+      tasks:
+        - task_key: gen
+          job_cluster_key: classic
+          libraries:
+            - whl: ${workspace.root_path}/artifacts/.internal/databricks_impulse-0.0.3-py3-none-any.whl
+            - whl: ${workspace.root_path}/artifacts/.internal/byod_demo-0.1.0-py3-none-any.whl
+            - pypi:
+                package: pydantic==2.11.7
+            - pypi:
+                package: PyYAML
+          notebook_task:
+            notebook_path: ../../00_data_generation.py
+            base_parameters:
+              adapter: ${var.adapter}
+              dataset_version: ${var.dataset_version}
+              catalog: ${var.catalog}
+              schema_prefix: ${var.schema_prefix}
+              n_containers: ${var.lt_n_containers}
+              duration_s: ${var.lt_duration_s}
+              frame_hz: ${var.lt_frame_hz}
+              entities_per_frame: ${var.lt_entities_per_frame}
+              track_len_mean_s: ${var.lt_track_len_mean_s}
+              skew: ${var.lt_skew}
+              seed: ${var.lt_seed}
+              encoding: ${var.lt_encoding}
+              self_check: "false"
+
+        - task_key: detect
+          depends_on:
+            - task_key: gen
+          job_cluster_key: classic
+          libraries:
+            - whl: ${workspace.root_path}/artifacts/.internal/databricks_impulse-0.0.3-py3-none-any.whl
+            - whl: ${workspace.root_path}/artifacts/.internal/byod_demo-0.1.0-py3-none-any.whl
+            - pypi:
+                package: pydantic==2.11.7
+            - pypi:
+                package: PyYAML
+          notebook_task:
+            notebook_path: ../../02_detect_events.py
+            base_parameters:
+              adapter: ${var.adapter}
+              dataset_version: ${var.dataset_version}
+              catalog: ${var.catalog}
+              schema_prefix: ${var.schema_prefix}
+              shuffle_partitions: ${var.lt_shuffle_partitions}
+              reduce_partitions: ${var.lt_reduce_partitions}

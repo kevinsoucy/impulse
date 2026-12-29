@@ -209,7 +209,6 @@ report.add_event(dense_urban)
 
 # COMMAND ----------
 
-from impulse_reporting.events.entity_event import EntityEvent
 from lib.series_defs import (
     register_ego_map_context,
     register_object_map_context,
@@ -222,23 +221,26 @@ else:
     register_object_tracks(db, cfg.t_object_tracks)
     ot = db.query.series("object_tracks")
 
-    # Per-object proximity — EntityEvent names *which* pedestrian (entity_key=object_id).
-    report.add_event(EntityEvent(
+    # Per-object proximity — `.each().ids()` emits one row per pedestrian and names
+    # it in entity_key.
+    report.add_event(BasicEvent(
         name="ped_close_per_object",
-        expr=(ot.detection_class == "pedestrian") & (ot.distance_m <= 15.0),
-        desc="Series: each pedestrian within 15 m (entity_key = object_id)",
+        expr=((ot.detection_class == "pedestrian") & (ot.distance_m <= 15.0))
+             .each().ids(as_="pedestrian"),
+        desc="Series: each pedestrian within 15 m (entity_key names the object)",
     ))
 
     # Cross-entity correlation — a VRU close while a car closes from ahead on radar.
-    report.add_event(EntityEvent(
+    # Each side finalizes with `.any().ids()`; the outer `&` is the time-overlap.
+    report.add_event(BasicEvent(
         name="vru_while_car_closing",
         expr=(
-            (ot.detection_class.isin(["cyclist", "motorcycle"]) & (ot.distance_m <= 8.0)).entity_condition()
+            (ot.detection_class.isin(["cyclist", "motorcycle"]) & (ot.distance_m <= 8.0))
+            .any().ids(as_="vru")
             & ((ot.detection_class == "car") & ot.azimuth.startswith("front")
                & ot.source.contains("radar") & (ot.distance_m <= 15.0)
-               & (ot.relative_velocity_ms < -0.5)).entity_condition()
+               & (ot.relative_velocity_ms < -0.5)).any().ids(as_="car")
         ),
-        per_entity_windowing=False,
         desc="Series cross-entity: two-wheeled VRU within 8 m while a car closes from ahead",
     ))
 
@@ -250,7 +252,7 @@ else:
         report.add_event(BasicEvent(
             name="ped_on_crossing_at_speed",
             expr=(ego_mapc.on_ped_crossing == 1)
-                 & ((ot.detection_class == "pedestrian") & (ot.distance_m <= 15.0)).entity_condition()
+                 & ((ot.detection_class == "pedestrian") & (ot.distance_m <= 15.0)).any()
                  & (vehicle_speed > 20.0),
             desc="Series three-table: pedestrian within 15 m + ego on a ped_crossing + speed > 20 kph",
         ))

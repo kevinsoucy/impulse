@@ -11,7 +11,7 @@
 # MAGIC **Series**; `vehicle_speed` is a scalar **channel**. Both resolve to
 # MAGIC time-intervals, so they combine with `&` in one expression — the engine
 # MAGIC correlates the two tables per recording in a single step, with no manual join
-# MAGIC and no pre-aggregation. An `EntityEvent` additionally records *which*
+# MAGIC and no pre-aggregation. Projecting `.ids(as_=…)` additionally records *which*
 # MAGIC pedestrian triggered each window in the `entity_key` column. The final event
 # MAGIC goes further — **cross-entity correlation**: two independent objects (a
 # MAGIC vulnerable road user and a car) overlapping in time, authored with string
@@ -41,7 +41,6 @@ from lib.series_defs import register_object_tracks
 from impulse_reporting.core.page import Page
 from impulse_reporting.core.report import Report
 from impulse_reporting.events.basic_event import BasicEvent
-from impulse_reporting.events.entity_event import EntityEvent
 from pyspark.sql import functions as F
 
 # COMMAND ----------
@@ -50,9 +49,41 @@ from pyspark.sql import functions as F
 
 # COMMAND ----------
 
-ctx = connect(dbutils, report_table_suffix="demo")
+ctx = connect(dbutils, report_table_suffix="demo", extra_widgets=[
+    ("shuffle_partitions", "0", "spark.sql.shuffle.partitions override (0 = Spark default; load-test lever)"),
+    ("reduce_partitions", "0", "explicit reduction-stage repartition width (0 = off; ADR-2 lever, AQE-safe)"),
+])
 cfg = ctx["cfg"]
 report_config = ctx["report_config"]
+
+# Optional parallelism override (load-test only; 0 = Spark default). Set defensively —
+# serverless rejects some confs, so a rejected one warns rather than failing the run.
+_shuffle = int(ctx.get("shuffle_partitions", "0") or "0")
+if _shuffle > 0:
+    for _k, _v in [("spark.sql.shuffle.partitions", str(_shuffle)),
+                   ("spark.sql.adaptive.coalescePartitions.enabled", "false")]:
+        try:
+            spark.conf.set(_k, _v)
+            print(f"✓ set {_k}={_v}")
+        except Exception as _e:
+            print(f"⚠️  could not set {_k}: {_e}")
+
+# ADR-2 reduction-stage repartition lever. Drives an explicit `.repartition(N, group_keys)`
+# inside the engine's per-track reduction (0 = off). On serverless this is a no-op — AQE
+# re-coalesces the result by bytes (S-7 R13). The lever only survives if AQE coalesce is
+# OFF, so when N>0 we also disable coalescePartitions and raise shuffle.partitions to >=N.
+# On serverless those two confs are locked (silently ignored) — which is why R13 stayed at
+# 9 tasks; on classic compute they take effect, which is what this exercises.
+_reduce_parts = int(ctx.get("reduce_partitions", "0") or "0")
+if _reduce_parts > 0:
+    for _k, _v in [("impulse.reduce.shuffle_partitions", str(_reduce_parts)),
+                   ("spark.sql.adaptive.coalescePartitions.enabled", "false"),
+                   ("spark.sql.shuffle.partitions", str(max(_reduce_parts, 200)))]:
+        try:
+            spark.conf.set(_k, _v)
+            print(f"✓ set {_k}={_v}")
+        except Exception as _e:
+            print(f"⚠️  could not set {_k}: {_e}")
 
 # COMMAND ----------
 
@@ -84,8 +115,18 @@ print("Series registered: object_tracks (signal_id='fusion')")
 # MAGIC > *"In which time intervals was a pedestrian within 15 m AND the vehicle moving faster than 30 kph?"*
 # MAGIC
 # MAGIC `ot.distance_m` is a per-object **series** column; `vehicle_speed` is a scalar
-# MAGIC **channel**. Both produce time-intervals, so they combine with `&` in one
-# MAGIC expression — the engine brings the two tables together per recording.
+# MAGIC **channel**. The pedestrian clause is an entity-bearing series predicate, so it
+# MAGIC must pick a **windowing verb** before it can back an event:
+# MAGIC
+# MAGIC - `.any()` — presence: does *any* matching pedestrian exist? One merged window.
+# MAGIC - `.each()` — one window per matching pedestrian.
+# MAGIC - `.ids(as_=…)` — also project the matched object ids into `entity_key`, under an alias.
+# MAGIC
+# MAGIC The finalized series leaf and the scalar `vehicle_speed` channel both resolve to
+# MAGIC time-intervals, so they combine with `&` in one expression — the engine brings
+# MAGIC the two tables together per recording. Every event is authored through the one
+# MAGIC `BasicEvent(...)` constructor; chaining `.ids()` is what routes it to per-object
+# MAGIC attribution.
 
 # COMMAND ----------
 
@@ -93,43 +134,43 @@ ot = db.query.series("object_tracks")
 vehicle_speed = db.query.channel(channel_name="Vehicle_Speed_kph")
 
 
-def risky_predicate():
-    """The risky-driving predicate: a pedestrian within 15 m while the vehicle is
-    moving faster than 30 kph. The class and distance clauses must hold for the
-    *same* object, so they are grouped with `.entity_condition()`. Built fresh per
-    event so each event owns its own predicate object.
+def pedestrian_close():
+    """The per-object clause — a pedestrian within 15 m. The class and distance
+    clauses must hold for the *same* object, which is exactly what same-series `&`
+    fusion gives you. Returns the bare partial; each event below picks its own
+    windowing verb (`.any()` / `.each()`) and id projection (`.ids()`). Built fresh
+    per event so each event owns its own predicate object.
     """
-    pedestrian_close = (
-        (ot.detection_class == "pedestrian") & (ot.distance_m <= 15.0)
-    ).entity_condition()
-    return pedestrian_close & (vehicle_speed > 30.0)
+    return (ot.detection_class == "pedestrian") & (ot.distance_m <= 15.0)
 
 
-# Presence — "did it happen in this recording?"
+# Presence — "did it happen in this recording?" `.any()` gives one merged window;
+# entity_key stays NULL.
 report.add_event(
     BasicEvent(
         name="pedestrian_high_speed_proximity",
-        expr=risky_predicate(),
+        expr=pedestrian_close().any() & (vehicle_speed > 30.0),
         desc="Pedestrian within 15 m of ego while vehicle speed exceeds 30 kph",
     )
 )
 
-# Which pedestrian — one output row per triggering object (entity_key populated).
+# Which pedestrian — `.each().ids()` emits one row per triggering object, each
+# naming its object id in entity_key.
 report.add_event(
-    EntityEvent(
+    BasicEvent(
         name="pedestrian_high_speed_per_object",
-        expr=risky_predicate(),
+        expr=pedestrian_close().each().ids(as_="pedestrian") & (vehicle_speed > 30.0),
         desc="Per-object: one row per pedestrian that triggered the window",
     )
 )
 
-# Combined — one output row per window, entity_key carries the union of objects.
+# Combined — `.any().ids()` keeps one row per window, with entity_key carrying the
+# roster of every pedestrian that triggered it.
 report.add_event(
-    EntityEvent(
+    BasicEvent(
         name="pedestrian_high_speed_combined",
-        expr=risky_predicate(),
-        per_entity_windowing=False,
-        desc="Per-window: one row per window, entity_key unions all triggering pedestrians",
+        expr=pedestrian_close().any().ids(as_="pedestrian") & (vehicle_speed > 30.0),
+        desc="Per-window: one row per window, entity_key rosters all triggering pedestrians",
     )
 )
 
@@ -141,9 +182,8 @@ report.add_event(
 # MAGIC speed channel). The next step is correlating **two independent
 # MAGIC entities**: *did a vulnerable road user pass close **while** a car closed on ego
 # MAGIC from ahead?* No single detection row is both a VRU and a car — so each side is
-# MAGIC finalized with `.entity_condition()` ("all my clauses hold for the SAME object;
-# MAGIC from here treat me as a session-scope window") and the outer `&` is the
-# MAGIC time-overlap of the two windows.
+# MAGIC finalized on its own with `.any().ids(as_=…)` ("does any such object exist, and
+# MAGIC name it") and the outer `&` is the time-overlap of the two windows.
 # MAGIC
 # MAGIC This event also exercises the **string predicate** operators on the
 # MAGIC per-object columns — `isin` (a class set), `startswith` (the azimuth sector
@@ -155,7 +195,7 @@ report.add_event(
 # A two-wheeled vulnerable road user (VRU) within 8 m. `isin` matches a class set.
 vru_close = (
     ot.detection_class.isin(["cyclist", "motorcycle"]) & (ot.distance_m <= 8.0)
-).entity_condition()
+).any().ids(as_="vru")
 
 # A car closing on ego from the forward arc, radar-confirmed. `startswith` on the
 # azimuth sector enum (front, front_left, front_right); `contains` on the
@@ -166,17 +206,16 @@ car_closing_ahead = (
     & ot.source.contains("radar")
     & (ot.distance_m <= 15.0)
     & (ot.relative_velocity_ms < -0.5)  # negative = approaching
-).entity_condition()
+).any().ids(as_="car")
 
 # Outer & = interval intersection: both windows overlap in the same recording,
-# regardless of which VRU and which car triggered each side. With
-# per_entity_windowing=False, one row per window carries a union entity_key naming
-# both the VRU and the car.
+# regardless of which VRU and which car triggered each side. Two `.any().ids()`
+# legs → one row per window whose entity_key carries both rosters, keyed by alias:
+# {"vru": {"fusion": [...]}, "car": {"fusion": [...]}}.
 report.add_event(
-    EntityEvent(
+    BasicEvent(
         name="vru_while_car_closing",
         expr=vru_close & car_closing_ahead,
-        per_entity_windowing=False,
         desc="A two-wheeled VRU within 8 m while a car closed from ahead on radar — two distinct objects overlapping in the same recording",
     )
 )
@@ -197,7 +236,8 @@ print("Cross-entity event registered: vru_while_car_closing (string ops: isin/st
 # MAGIC
 # MAGIC `ego_map_context` has no entity (one ego per frame), so `on_ped_crossing == 1`
 # MAGIC is a **presence** leaf — placed first so the `&` auto-finalizes it — while the
-# MAGIC pedestrian clause stays per-object via `.entity_condition()`.
+# MAGIC pedestrian clause picks its verb (`.any()` for presence, `.each().ids()` for
+# MAGIC per-object attribution).
 # MAGIC
 # MAGIC Runs only if the map_context tables exist (built by `01_ingest` Step 5b). On an
 # MAGIC adapter/run without map data, the block is skipped — the notebook stays generic.
@@ -215,30 +255,31 @@ else:
 
     ego_mapc = db.query.series("ego_map_context")
 
-    def map_scenario():
-        """The three-table scenario predicate, built fresh per event."""
-        ped_close = (
-            (ot.detection_class == "pedestrian") & (ot.distance_m <= 15.0)
-        ).entity_condition()
+    def map_scenario(ped_leaf):
+        """The three-table scenario predicate. `ped_leaf` is the finalized pedestrian
+        clause — `.any()` for presence, `.each().ids()` for per-object attribution."""
         ego_on_crossing = ego_mapc.on_ped_crossing == 1  # presence leaf (no entity_key)
         # ego_on_crossing first → _PartialPredicate.__and__ finalizes it as presence.
-        return ego_on_crossing & ped_close & (vehicle_speed > 20.0)
+        return ego_on_crossing & ped_leaf & (vehicle_speed > 20.0)
+
+    def ped_clause():
+        return (ot.detection_class == "pedestrian") & (ot.distance_m <= 15.0)
 
     report.add_event(
         BasicEvent(
             name="pedestrian_on_crossing_at_speed",
-            expr=map_scenario(),
+            expr=map_scenario(ped_clause().any()),
             desc="Pedestrian within 15 m while ego is on a ped_crossing and speed > 20 kph — channel + object_tracks + map_context in one predicate",
         )
     )
     report.add_event(
-        EntityEvent(
+        BasicEvent(
             name="pedestrian_on_crossing_at_speed_per_object",
-            expr=map_scenario(),
+            expr=map_scenario(ped_clause().each().ids(as_="pedestrian")),
             desc="Per-pedestrian attribution for the three-table map scenario",
         )
     )
-    print("Map showcase events registered: BasicEvent + EntityEvent (three-table)")
+    print("Map showcase events registered: presence + per-object (three-table)")
 
 # COMMAND ----------
 
@@ -259,11 +300,11 @@ print("✓ event_instance_fact written to gold")
 
 # MAGIC %md ## Inspect detected events + the entity_key map
 # MAGIC
-# MAGIC `entity_key` is a JSON map identifying the triggering object(s), e.g.
-# MAGIC `{"object_tracks": {"fusion": ["47"]}}`. `BasicEvent` rows leave it `NULL`;
-# MAGIC the `EntityEvent`s populate it. The cross-entity `vru_while_car_closing` row
-# MAGIC carries a **union** map naming both the VRU and the car that co-occurred, e.g.
-# MAGIC `{"object_tracks": {"fusion": ["12", "47"]}}`.
+# MAGIC `entity_key` is a JSON map identifying the triggering object(s), keyed by the
+# MAGIC alias passed to `.ids(as_=…)`, e.g. `{"pedestrian": {"fusion": ["47"]}}`. Events
+# MAGIC without `.ids()` leave it `NULL`; the projected events populate it. The
+# MAGIC cross-entity `vru_while_car_closing` row carries both rosters under their
+# MAGIC aliases, e.g. `{"vru": {"fusion": ["12"]}, "car": {"fusion": ["47"]}}`.
 
 # COMMAND ----------
 
@@ -288,9 +329,9 @@ event_dimension_table = cfg.t_event_dimension
 # MAGIC %md ## Validation
 # MAGIC
 # MAGIC Guards the run: `event_instance_fact` must be non-empty and the per-object
-# MAGIC `EntityEvent` must populate `entity_key`. The cross-entity and map-scenario
-# MAGIC events are reported but not required — they are genuinely sparse on
-# MAGIC `v1.0-mini` and fire on `v1.0-trainval`.
+# MAGIC event (`.each().ids()`) must populate `entity_key`. The cross-entity and
+# MAGIC map-scenario events are reported but not required — they are genuinely sparse
+# MAGIC on `v1.0-mini` and fire on `v1.0-trainval`.
 
 # COMMAND ----------
 
@@ -304,7 +345,7 @@ assert n_events > 0, (
     f"or predicate doesn't match any data ranges. Table: {event_fact_table}"
 )
 
-# entity_key must be present on the per-object EntityEvent rows.
+# entity_key must be present on the per-object (.each().ids()) rows.
 per_obj_with_key = (
     fact.join(dim, "event_id")
     .filter(F.col("event_name") == "pedestrian_high_speed_per_object")
@@ -312,7 +353,7 @@ per_obj_with_key = (
     .count()
 )
 assert per_obj_with_key > 0, (
-    "EntityEvent 'pedestrian_high_speed_per_object' produced no rows with a populated "
+    "Event 'pedestrian_high_speed_per_object' produced no rows with a populated "
     "entity_key — cross-series entity attribution did not resolve."
 )
 

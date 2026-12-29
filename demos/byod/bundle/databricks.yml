@@ -27,11 +27,16 @@
 # Two shared (production) deployments: `mini` (NuScenes v1.0-mini) and `full`
 # (NuScenes v1.0-trainval). Each lands in its own schema set + root_path.
 #
-# Deploy:    databricks bundle deploy -t mini --var "catalog=<cat>" --profile <ws>
-#            databricks bundle deploy -t full --var "catalog=<cat>" --profile <ws>
+# A third target `loadtest` provisions a synthetic-data load test (story S-7) into its
+# own demo_loadtest_* schemas + root_path — isolated from mini/full.
+#
+# Deploy:    databricks bundle deploy -t mini     --var "catalog=<cat>" --profile <ws>
+#            databricks bundle deploy -t full     --var "catalog=<cat>" --profile <ws>
+#            databricks bundle deploy -t loadtest --var "catalog=<cat>" --profile <ws>
 # Run:       databricks bundle run bootstrap_job -t <mini|full> --var "catalog=<cat>" --profile <ws>
 #            databricks bundle run run_all_job   -t <mini|full> --var "catalog=<cat>" --profile <ws>
-# Tear down: databricks bundle destroy -t <mini|full> --profile <ws>
+#            databricks bundle run loadtest_job  -t loadtest    --var "catalog=<cat>" --profile <ws>
+# Tear down: databricks bundle destroy -t <mini|full|loadtest> --profile <ws>
 
 bundle:
   name: demo
@@ -79,6 +84,46 @@ variables:
     description: "Prefix for the demo's three schemas. Schemas created: <prefix>_silver, <prefix>_perception_silver, <prefix>_gold."
     default: demo
 
+  # ── Synthetic load-test generation (loadtest_job / 00_data_generation only) ──
+  # Defaults are deliberately tiny (a fast smoke run). Scale up per S-7 axis via
+  # --var at run time, e.g. --var "n_containers=200" --var "entities_per_frame=200".
+  lt_n_containers:
+    description: "Load test: number of synthetic recordings (fan-out axis)."
+    default: "3"
+  lt_duration_s:
+    description: "Load test: recording duration in seconds."
+    default: "60"
+  lt_frame_hz:
+    description: "Load test: frame rate in Hz (density axis)."
+    default: "10"
+  lt_entities_per_frame:
+    description: "Load test: mean objects active per frame (density axis)."
+    default: "20"
+  lt_track_len_mean_s:
+    description: "Load test: mean track lifetime in seconds."
+    default: "4"
+  lt_skew:
+    description: "Load test: duration multiplier for the first ~10% of recordings (skew axis; 1.0 = uniform)."
+    default: "1.0"
+  lt_seed:
+    description: "Load test: reproducibility salt (same params + seed → same data)."
+    default: "42"
+  lt_encoding:
+    description: "Load test: object_tracks encoding — per_frame (point-in-time) or rle (segments)."
+    default: "per_frame"
+  lt_self_check:
+    description: "Load test: run 00's in-notebook cross-series self-check (used by loadtest_gen_job, esp. for rle which 02 cannot read)."
+    default: "true"
+  lt_performance_target:
+    description: "Load test: serverless scaling mode — STANDARD (cost-optimized, conservative) or PERFORMANCE_OPTIMIZED (aggressive scale-up, premium rate)."
+    default: "STANDARD"
+  lt_shuffle_partitions:
+    description: "Load test: spark.sql.shuffle.partitions override applied in 00/02 (0 = leave Spark default). Raises task parallelism for the per-track reduction."
+    default: "0"
+  lt_reduce_partitions:
+    description: "Load test: explicit reduction-stage repartition width N (ADR-2 lever; 0 = off). Drives `.repartition(N, group_keys)` inside the engine reduction — AQE-safe, unlike lt_shuffle_partitions. The S-7 step-R sweep variable."
+    default: "0"
+
 targets:
   # Two shared (production) deployments side by side, distinguished by dataset
   # variant + schema_prefix and isolated by root_path. notebook_env.yml
@@ -102,3 +147,25 @@ targets:
       schema_prefix: demo_trainval
     workspace:
       root_path: /Workspace/Shared/.bundle/${bundle.name}/full
+
+  # Synthetic load test (no real data) → demo_loadtest_{silver,perception_silver,gold}.
+  # Isolated from mini/full by both schema_prefix and root_path, so deploying or running
+  # it never disturbs those deployments. Runs the loadtest_job (00_data_generation →
+  # 02_detect_events). Scale is set per-run via the 00 widgets' base_parameters.
+  loadtest:
+    mode: production
+    variables:
+      schema_prefix: demo_loadtest
+    workspace:
+      root_path: /Workspace/Shared/.bundle/${bundle.name}/loadtest
+
+  # Classic-compute load test (ADR-2 repartition-lever test), deployed to a
+  # classic-capable workspace (e.g. fevm-impulse-classic-lt). Separate target =
+  # separate Terraform state, so it never collides with the serverless `loadtest`
+  # state (which is bound to the serverless-only workspace). Runs loadtest_classic_job.
+  loadtest_classic:
+    mode: production
+    variables:
+      schema_prefix: demo_loadtest
+    workspace:
+      root_path: /Workspace/Shared/.bundle/${bundle.name}/loadtest_classic

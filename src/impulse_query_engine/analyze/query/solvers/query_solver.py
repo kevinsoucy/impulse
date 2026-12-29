@@ -337,7 +337,32 @@ class QuerySolver(ABC):
             tend_col=self.REDUCED_TEND,
         )
         group_cols = [cid, signal_col, *entity_cols]
+        # Reduction-stage parallelism knob (ADR-2). The per-track applyInPandas below is
+        # group-bound (~800 µs/group). The hope was an explicit keyed repartition would
+        # spread the groups across N tasks and break the ~9-18-task ceiling AQE imposes.
+        # SERVERLESS RESULT (S-7 R13, 2026-06-05): it does NOT — AQEShuffleRead re-coalesces
+        # this shuffle by *bytes* (194 MB → 9 tasks) regardless of N, so the repartition
+        # gives no speedup on serverless (where adaptive.* is locked). It MAY help on classic
+        # compute (coalesce disablable). Kept off by default (conf unset → no repartition →
+        # today's behavior) as a ready classic-compute knob; superseded by Layer 2 (removing
+        # the per-track dispatch), which is the actual fleet-scale fix. See adr_series_reduction.md.
+        n_parts = self._reduce_partition_count(spark)
+        if n_parts > 0:
+            df = df.repartition(n_parts, *group_cols)
         return df.groupBy(*group_cols).applyInPandas(udf, self._reduced_schema())
+
+    @staticmethod
+    def _reduce_partition_count(spark) -> int:
+        """Explicit ``.repartition(N)`` width for the per-(container, signal, entity)
+        reduction stage, or 0 (default) to leave it on Spark's default partitioning.
+        Read from the ``impulse.reduce.shuffle_partitions`` Spark conf. NOTE: ineffective
+        on serverless — AQE re-coalesces the result by bytes (S-7 R13); off by default and
+        retained only for a possible classic-compute test. Layer 2 is the real fix."""
+        try:
+            n = int(spark.conf.get("impulse.reduce.shuffle_partitions", "0"))
+        except Exception:
+            return 0
+        return n if n > 0 else 0
 
     @staticmethod
     def _reduce_group_udf(group_df, *, leaves, cid_col, signal_col, entity_cols, tstart_col, tend_col):

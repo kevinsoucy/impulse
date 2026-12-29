@@ -73,6 +73,27 @@ databricks bundle run run_all_job --target shared --profile <your-workspace-prof
 
 `bootstrap_job` runs `01_ingest.py` with `bootstrap_only=true`: provisions the three schemas + four volumes (idempotent `CREATE … IF NOT EXISTS`), creates the empty ADAS tables, writes metadata via the selected adapter, then exits. Re-runnable idempotently as a recovery / table-reset step.
 
+---
+
+## Load test (synthetic data — story S-7)
+
+Validates the cross-series cogroup at scale **without real nuScenes data**. `00_data_generation.py` synthesizes realistic `object_tracks` (stable per-object tracks, smooth random-walk motion, seeded/reproducible) plus the companion `channels` / `*_tags` / `*_metrics` tables, then the standard event suite runs against it. Everything lands in isolated `demo_loadtest_*` schemas via the dedicated `loadtest` target — it never touches the `mini`/`full` deployments.
+
+```bash
+# Generate (per_frame) → detect, at configurable scale. Bake scale at DEPLOY time
+# (bundle run --var does NOT override deployed notebook base_parameters — CLI 1.0.0):
+databricks bundle deploy -t loadtest --var "catalog=<cat>" \
+  --var "lt_n_containers=50" --var "lt_duration_s=1800" --var "lt_frame_hz=10" \
+  --var "lt_entities_per_frame=100" --var "lt_skew=1.0" --profile <profile>
+databricks bundle run loadtest_job -t loadtest --var "catalog=<cat>" <same --var flags> --profile <profile>
+```
+
+- **`loadtest_job`** — `00_data_generation` (`per_frame`) → `02_detect_events`.
+- **`loadtest_gen_job`** — generation only + in-notebook self-check; use for `--var "lt_encoding=rle"` (the RLE shape, which `02`'s point-in-time registration can't read).
+- **Scale knobs** (`lt_*` vars): `n_containers` (fan-out), `duration_s` · `frame_hz` · `entities_per_frame` (density), `skew`, `seed`, `encoding`, `self_check`.
+
+**Results, KPIs, and the scaling model are tracked in [`../LOADTEST_RESULTS.md`](../LOADTEST_RESULTS.md).** Headline: detect cost is ~linear in per-entity *group count* (≈ total tracks), not rows; `frame_hz` is nearly free on detect compute; recommended tracking-table default is **5 Hz**.
+
 `run_all_job` runs four notebooks in sequence — `01_ingest` → `02_detect_events` → `03_per_event_detail` → `04_visualize` — recreating the silver + perception_silver + gold tables on every run. (`01_ingest.py` repeats the `CREATE … IF NOT EXISTS` cells so `run_all_job` is self-sufficient even on a workspace where `bootstrap_job` was never run — but the dataset still has to be staged before the scalars-ingest cell of `01_ingest.py` reads it.)
 
 The adapter's `config.yaml` controls `dataroot_template`, which determines the expected layout under `<raw>/<dataset_version>/`.
